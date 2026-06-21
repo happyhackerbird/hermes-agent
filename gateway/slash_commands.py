@@ -3212,6 +3212,7 @@ class GatewaySlashCommandsMixin:
                     reasoning=msg.get("reasoning"),
                     reasoning_content=msg.get("reasoning_content"),
                     reasoning_details=msg.get("reasoning_details"),
+                    gemini_thought_signature=msg.get("gemini_thought_signature") if msg.get("role") == "assistant" else None,
                     codex_reasoning_items=msg.get("codex_reasoning_items"),
                     codex_message_items=msg.get("codex_message_items"),
                 )

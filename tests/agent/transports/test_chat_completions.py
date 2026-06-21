@@ -84,6 +84,48 @@ class TestChatCompletionsBasic:
                 "google": {"thought_signature": "SIG_123"}
             }, model
 
+    def _msg_with_message_signature(self):
+        return [
+            {"role": "assistant", "content": "the answer",
+             "gemini_thought_signature": "SIG"},
+        ]
+
+    def test_convert_messages_strips_message_signature_for_non_gemini(self, transport):
+        """The message-level gemini_thought_signature carrier must be stripped
+        for a non-Gemini model — strict providers reject unknown top-level keys.
+        """
+        msgs = self._msg_with_message_signature()
+        result = transport.convert_messages(
+            msgs, model="accounts/fireworks/models/llama-v3p1-70b"
+        )
+        assert "gemini_thought_signature" not in result[0]
+        # Original list untouched (deepcopy-on-demand)
+        assert msgs[0]["gemini_thought_signature"] == "SIG"
+
+    def test_convert_messages_strips_message_signature_for_gemini_openai_compat(self, transport):
+        """The Gemini OpenAI-compat endpoint (…/openai) serializes the message
+        dict as-is and would 400 on the unknown top-level field, so it must be
+        stripped even though the model is Gemini-family.
+        """
+        msgs = self._msg_with_message_signature()
+        result = transport.convert_messages(
+            msgs,
+            model="gemini-3-pro",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        assert "gemini_thought_signature" not in result[0]
+        assert msgs[0]["gemini_thought_signature"] == "SIG"
+
+    def test_convert_messages_keeps_message_signature_for_native_gemini(self, transport):
+        """A native Gemini endpoint consumes the signature on replay; keep it."""
+        msgs = self._msg_with_message_signature()
+        result = transport.convert_messages(
+            msgs,
+            model="gemini-3-pro",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+        )
+        assert result[0]["gemini_thought_signature"] == "SIG"
+
     def test_convert_messages_strips_tool_name(self, transport):
         """Internal `tool_name` (used for FTS indexing in the SQLite store) is
         not part of the OpenAI Chat Completions schema. Strict providers like

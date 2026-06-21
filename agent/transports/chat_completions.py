@@ -161,8 +161,19 @@ class ChatCompletionsTransport(ProviderTransport):
           ``Extra inputs are not permitted, field: 'messages[N]._empty_recovery_synthetic'``,
           which then poisons every subsequent request in the session.
         """
+        from agent.gemini_native_adapter import is_native_gemini_base_url
+
         strip_extra_content = not _model_consumes_thought_signature(
             kwargs.get("model")
+        )
+        # The message-level gemini_thought_signature carrier must reach the wire
+        # only for a native Gemini endpoint that consumes it; strip it for
+        # non-Gemini models AND for the Gemini OpenAI-compat endpoint (…/openai),
+        # which serializes the message dict as-is and would 400 on the unknown
+        # top-level field (the native adapter ignores unknown keys instead).
+        strip_message_signature = not (
+            _model_consumes_thought_signature(kwargs.get("model"))
+            and is_native_gemini_base_url(kwargs.get("base_url"))
         )
         needs_sanitize = False
         for msg in messages:
@@ -173,6 +184,7 @@ class ChatCompletionsTransport(ProviderTransport):
                 or "codex_message_items" in msg
                 or "tool_name" in msg
                 or "timestamp" in msg  # #47868 — strict providers reject this
+                or (strip_message_signature and "gemini_thought_signature" in msg)
             ):
                 needs_sanitize = True
                 break
@@ -203,6 +215,8 @@ class ChatCompletionsTransport(ProviderTransport):
             msg.pop("codex_message_items", None)
             msg.pop("tool_name", None)
             msg.pop("timestamp", None)  # #47868 — leak into strict providers
+            if strip_message_signature:
+                msg.pop("gemini_thought_signature", None)
             # Drop all Hermes-internal scaffolding markers (``_``-prefixed).
             # OpenAI's message schema has no ``_``-prefixed fields, so this
             # is safe and future-proofs against new markers being added.
@@ -276,7 +290,9 @@ class ChatCompletionsTransport(ProviderTransport):
         # Codex sanitization: drop reasoning_items / call_id / response_item_id.
         # Pass model so the Gemini thought_signature (extra_content) is kept for
         # Gemini targets and stripped for strict non-Gemini providers.
-        sanitized = self.convert_messages(messages, model=model)
+        sanitized = self.convert_messages(
+            messages, model=model, base_url=params.get("base_url")
+        )
 
         # ── Provider profile: single-path when present ──────────────────
         _profile = params.get("provider_profile")

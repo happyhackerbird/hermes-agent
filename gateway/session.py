@@ -1369,6 +1369,7 @@ class SessionStore:
                     reasoning=message.get("reasoning") if message.get("role") == "assistant" else None,
                     reasoning_content=message.get("reasoning_content") if message.get("role") == "assistant" else None,
                     reasoning_details=message.get("reasoning_details") if message.get("role") == "assistant" else None,
+                    gemini_thought_signature=message.get("gemini_thought_signature") if message.get("role") == "assistant" else None,
                     codex_reasoning_items=message.get("codex_reasoning_items") if message.get("role") == "assistant" else None,
                     codex_message_items=message.get("codex_message_items") if message.get("role") == "assistant" else None,
                     # Platform-side message id (yuanbao msg_id, telegram update_id, …).

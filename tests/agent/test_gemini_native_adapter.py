@@ -408,3 +408,104 @@ def test_explicit_max_tokens_is_respected():
 
     req = build_gemini_request(messages=[{"role": "user", "content": "hi"}], max_tokens=4096)
     assert req["generationConfig"]["maxOutputTokens"] == 4096
+
+
+def test_translate_response_captures_thought_signature_on_text_part():
+    from agent.gemini_native_adapter import translate_gemini_response
+
+    payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "the answer", "thoughtSignature": "SIG"},
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 1,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 2,
+        },
+    }
+
+    response = translate_gemini_response(payload, model="gemini-3-pro")
+    assert response.choices[0].message.gemini_thought_signature == "SIG"
+
+
+def test_translate_response_captures_thought_signature_on_thought_part():
+    from agent.gemini_native_adapter import translate_gemini_response
+
+    payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "reasoning...", "thoughtSignature": "SIG"},
+                        {"text": "the answer"},
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 1,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 2,
+        },
+    }
+
+    response = translate_gemini_response(payload, model="gemini-3-pro")
+    assert response.choices[0].message.gemini_thought_signature == "SIG"
+
+
+def test_translate_response_no_signature_leaves_field_none():
+    from agent.gemini_native_adapter import translate_gemini_response
+
+    payload = {
+        "candidates": [
+            {"content": {"parts": [{"text": "plain answer"}]}, "finishReason": "STOP"}
+        ],
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+    }
+
+    response = translate_gemini_response(payload, model="gemini-3-pro")
+    assert response.choices[0].message.gemini_thought_signature is None
+
+
+def test_stream_event_emits_thought_signature_on_text_delta():
+    from agent.gemini_native_adapter import translate_stream_event
+
+    event = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "answer", "thoughtSignature": "SIG"}]},
+                "finishReason": "STOP",
+            }
+        ]
+    }
+
+    chunks = translate_stream_event(event, model="gemini-3-pro", tool_call_indices={})
+    assert chunks[0].choices[0].delta.gemini_thought_signature == "SIG"
+
+
+def test_build_native_request_replays_thought_signature_on_text_part():
+    from agent.gemini_native_adapter import build_gemini_request
+
+    request = build_gemini_request(
+        messages=[
+            {
+                "role": "assistant",
+                "content": "the answer",
+                "gemini_thought_signature": "SIG",
+            },
+        ],
+        tools=[],
+        tool_choice=None,
+    )
+
+    parts = request["contents"][0]["parts"]
+    assert parts[0]["text"] == "the answer"
+    assert parts[0]["thoughtSignature"] == "SIG"

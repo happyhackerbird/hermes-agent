@@ -324,6 +324,19 @@ def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[st
         content_parts = _extract_multimodal_parts(msg.get("content"))
         parts.extend(content_parts)
 
+        # Replay a Gemini 3 thoughtSignature that rode on a non-functionCall
+        # (text/thought) part: re-attach it to the first emitted text part so
+        # the model's opaque reasoning state survives the round trip. Tool-call
+        # signatures travel the separate extra_content path, so this carrier is
+        # only attached to a text part (never a functionCall part).
+        if role == "assistant":
+            msg_signature = msg.get("gemini_thought_signature")
+            if isinstance(msg_signature, str) and msg_signature:
+                for content_part in content_parts:
+                    if isinstance(content_part, dict) and "text" in content_part:
+                        content_part["thoughtSignature"] = msg_signature
+                        break
+
         tool_calls = msg.get("tool_calls") or []
         if isinstance(tool_calls, list):
             for tool_call in tool_calls:
@@ -512,15 +525,22 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
     text_pieces: List[str] = []
     reasoning_pieces: List[str] = []
     tool_calls: List[SimpleNamespace] = []
+    message_signature: Optional[str] = None
 
     for index, part in enumerate(parts or []):
         if not isinstance(part, dict):
             continue
         if part.get("thought") is True and isinstance(part.get("text"), str):
             reasoning_pieces.append(part["text"])
+            sig = part.get("thoughtSignature")
+            if message_signature is None and isinstance(sig, str) and sig:
+                message_signature = sig
             continue
         if isinstance(part.get("text"), str):
             text_pieces.append(part["text"])
+            sig = part.get("thoughtSignature")
+            if message_signature is None and isinstance(sig, str) and sig:
+                message_signature = sig
             continue
         fc = part.get("functionCall")
         if isinstance(fc, dict) and fc.get("name"):
@@ -557,6 +577,7 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
         reasoning=reasoning,
         reasoning_content=reasoning,
         reasoning_details=None,
+        gemini_thought_signature=message_signature,
     )
     choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
     return SimpleNamespace(
@@ -580,6 +601,7 @@ def _make_stream_chunk(
     tool_call_delta: Optional[Dict[str, Any]] = None,
     finish_reason: Optional[str] = None,
     reasoning: str = "",
+    gemini_thought_signature: Optional[str] = None,
 ) -> _GeminiStreamChunk:
     delta_kwargs: Dict[str, Any] = {
         "role": "assistant",
@@ -588,6 +610,8 @@ def _make_stream_chunk(
         "reasoning": None,
         "reasoning_content": None,
     }
+    if isinstance(gemini_thought_signature, str) and gemini_thought_signature:
+        delta_kwargs["gemini_thought_signature"] = gemini_thought_signature
     if content:
         delta_kwargs["content"] = content
     if tool_call_delta is not None:
@@ -655,11 +679,25 @@ def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices:
     for part_index, part in enumerate(parts):
         if not isinstance(part, dict):
             continue
+        part_sig = part.get("thoughtSignature")
+        part_sig = part_sig if isinstance(part_sig, str) and part_sig else None
         if part.get("thought") is True and isinstance(part.get("text"), str):
-            chunks.append(_make_stream_chunk(model=model, reasoning=part["text"]))
+            chunks.append(
+                _make_stream_chunk(
+                    model=model,
+                    reasoning=part["text"],
+                    gemini_thought_signature=part_sig,
+                )
+            )
             continue
         if isinstance(part.get("text"), str) and part["text"]:
-            chunks.append(_make_stream_chunk(model=model, content=part["text"]))
+            chunks.append(
+                _make_stream_chunk(
+                    model=model,
+                    content=part["text"],
+                    gemini_thought_signature=part_sig,
+                )
+            )
         fc = part.get("functionCall")
         if isinstance(fc, dict) and fc.get("name"):
             name = str(fc["name"])

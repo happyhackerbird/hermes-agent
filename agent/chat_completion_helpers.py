@@ -952,6 +952,14 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         if preserved:
             msg["reasoning_details"] = preserved
 
+    # Gemini 3 thoughtSignature carried on a non-functionCall (text/thought)
+    # part: an opaque string the native adapter captured on parse. Preserve it
+    # on the assistant message so it survives persistence and is replayed onto
+    # the rebuilt text part for reasoning continuity.
+    sig = getattr(assistant_message, "gemini_thought_signature", None)
+    if isinstance(sig, str) and sig:
+        msg["gemini_thought_signature"] = sig
+
     # Anthropic interleaved-thinking replay: when a turn interleaves signed
     # thinking blocks with tool_use, the parallel reasoning_details +
     # tool_calls fields lose the cross-type ordering, and reconstruction
@@ -1889,6 +1897,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         model_name = None
         role = "assistant"
         reasoning_parts: list = []
+        gemini_thought_signature_acc = None
         usage_obj = None
         for chunk in stream:
             last_chunk_time["t"] = time.time()
@@ -1933,6 +1942,13 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 reasoning_parts.append(reasoning_text)
                 _fire_first_delta()
                 agent._fire_reasoning_delta(reasoning_text)
+
+            # Accumulate a Gemini 3 thoughtSignature emitted on a text/thought
+            # chunk delta (native adapter); first non-empty string wins so the
+            # opaque reasoning state threads through to the persisted message.
+            _sig = getattr(delta, "gemini_thought_signature", None)
+            if isinstance(_sig, str) and _sig and gemini_thought_signature_acc is None:
+                gemini_thought_signature_acc = _sig
 
             # Accumulate text content — fire callback only when no tool calls
             if delta and delta.content:
@@ -2122,6 +2138,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 content=full_content,
                 tool_calls=None,
                 reasoning_content=full_reasoning,
+                gemini_thought_signature=gemini_thought_signature_acc,
             )
             mock_choice = SimpleNamespace(
                 index=0,
@@ -2146,6 +2163,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             content=full_content,
             tool_calls=mock_tool_calls,
             reasoning_content=full_reasoning,
+            gemini_thought_signature=gemini_thought_signature_acc,
         )
         mock_choice = SimpleNamespace(
             index=0,
