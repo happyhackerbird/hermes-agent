@@ -868,6 +868,69 @@ class TestChatCompletionsNormalize:
         nr = transport.normalize_response(r)
         assert nr.provider_data == {"reasoning_content": "model-extra scratchpad"}
 
+    def test_reasoning_text_mapped_on_empty_content(self, transport):
+        """copilot-api's gemini-3-flash returns thinking in ``reasoning_text``
+        (model_extra), not ``reasoning_content``.  On a thinking-only turn
+        (empty content, no reasoning_content) it must be mapped to
+        reasoning_content so the turn is seen as having reasoning and the
+        thinking-only continuation fires instead of an empty-retry dead-end."""
+        r = SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=None,
+                    reasoning=None,
+                    model_extra={"reasoning_text": "X", "reasoning_opaque": "BLOB"},
+                ),
+                finish_reason="stop",
+            )],
+            usage=None,
+        )
+        nr = transport.normalize_response(r)
+        assert nr.reasoning_content == "X"
+        assert nr.provider_data == {"reasoning_content": "X"}
+
+    def test_reasoning_text_ignored_on_content_bearing_turn(self, transport):
+        """A content-bearing turn carrying ``reasoning_text`` in model_extra is
+        left unchanged — reasoning_content stays None so no new field reaches
+        the wire on working turns (deploy-safety by construction)."""
+        r = SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content="here is my answer",
+                    tool_calls=None,
+                    reasoning=None,
+                    model_extra={"reasoning_text": "scratchpad"},
+                ),
+                finish_reason="stop",
+            )],
+            usage=None,
+        )
+        nr = transport.normalize_response(r)
+        assert nr.content == "here is my answer"
+        assert nr.reasoning_content is None
+        assert nr.provider_data is None
+
+    def test_reasoning_text_not_consulted_when_reasoning_content_present(self, transport):
+        """When a real ``reasoning_content`` is already set, ``reasoning_text``
+        is never consulted — the existing reasoning path is unaffected."""
+        r = SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=None,
+                    reasoning=None,
+                    reasoning_content="real scratchpad",
+                    model_extra={"reasoning_text": "should-be-ignored"},
+                ),
+                finish_reason="stop",
+            )],
+            usage=None,
+        )
+        nr = transport.normalize_response(r)
+        assert nr.reasoning_content == "real scratchpad"
+        assert nr.provider_data == {"reasoning_content": "real scratchpad"}
+
     def test_refusal_field_promoted_to_content_filter(self, transport):
         """OpenAI-compatible proxies (e.g. Nous Portal fronting Anthropic) can
         surface a Claude refusal via ``message.refusal`` with empty content and
@@ -1058,3 +1121,106 @@ class TestChatCompletionsGeminiNativeExtraBodyStrip:
         )
         eb = kw.get("extra_body")
         assert eb and "tags" in eb
+
+
+# ── Streaming: copilot gemini-3 reasoning_text on thinking-only turns ──────
+
+from unittest.mock import MagicMock, patch  # noqa: E402
+
+
+def _stream_chunk(content=None, reasoning_text=None, reasoning_text_in_extra=None,
+                  finish_reason=None):
+    """Build a streaming chunk whose delta optionally carries reasoning_text
+    directly or inside model_extra (mirroring copilot-api's gemini-3-flash)."""
+    kwargs = dict(content=content, tool_calls=None,
+                  reasoning_content=None, reasoning=None)
+    if reasoning_text is not None:
+        kwargs["reasoning_text"] = reasoning_text
+    if reasoning_text_in_extra is not None:
+        kwargs["model_extra"] = {"reasoning_text": reasoning_text_in_extra}
+    delta = SimpleNamespace(**kwargs)
+    choice = SimpleNamespace(index=0, delta=delta, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], model="copilot/gemini-3-flash", usage=None)
+
+
+def _streaming_agent():
+    from run_agent import AIAgent
+    agent = AIAgent(
+        api_key="test-key",
+        base_url="https://example.com/v1",
+        model="copilot/gemini-3-flash",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=True,
+    )
+    agent.api_mode = "chat_completions"
+    agent._interrupt_requested = False
+    return agent
+
+
+class TestStreamingReasoningTextThinkingOnly:
+    """The streaming accumulator must surface a streamed ``reasoning_text``
+    (copilot-api gemini-3-flash) as ``reasoning_content`` on a thinking-only
+    turn (empty content) so the rebuilt mock message is not seen as empty."""
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_thinking_only_reasoning_text_surfaced(self, _mock_close, mock_create):
+        def _thinking_only_stream():
+            yield _stream_chunk(reasoning_text="thinking ")
+            yield _stream_chunk(reasoning_text="hard")
+            yield _stream_chunk(content="", finish_reason="stop")
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = (
+            lambda *a, **kw: _thinking_only_stream()
+        )
+        mock_create.return_value = mock_client
+
+        agent = _streaming_agent()
+        response = agent._interruptible_streaming_api_call({})
+
+        msg = response.choices[0].message
+        assert (msg.content or "") == ""
+        assert msg.reasoning_content == "thinking hard"
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_thinking_only_reasoning_text_from_model_extra(self, _mock_close, mock_create):
+        def _thinking_only_stream():
+            yield _stream_chunk(reasoning_text_in_extra="from-extra")
+            yield _stream_chunk(content="", finish_reason="stop")
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = (
+            lambda *a, **kw: _thinking_only_stream()
+        )
+        mock_create.return_value = mock_client
+
+        agent = _streaming_agent()
+        response = agent._interruptible_streaming_api_call({})
+
+        assert response.choices[0].message.reasoning_content == "from-extra"
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_content_bearing_turn_ignores_reasoning_text(self, _mock_close, mock_create):
+        """A content-bearing stream carrying reasoning_text is left unchanged —
+        reasoning_content stays None (the wire-safe, content-bearing path)."""
+        def _content_stream():
+            yield _stream_chunk(reasoning_text="scratchpad")
+            yield _stream_chunk(content="the answer", finish_reason="stop")
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = (
+            lambda *a, **kw: _content_stream()
+        )
+        mock_create.return_value = mock_client
+
+        agent = _streaming_agent()
+        agent._fire_stream_delta = lambda text: None
+        response = agent._interruptible_streaming_api_call({})
+
+        msg = response.choices[0].message
+        assert msg.content == "the answer"
+        assert msg.reasoning_content is None

@@ -660,6 +660,24 @@ class ChatCompletionsTransport(ProviderTransport):
             if isinstance(model_extra, dict) and "reasoning_content" in model_extra:
                 reasoning_content = model_extra["reasoning_content"]
 
+        # copilot-api's gemini-3-flash returns thinking in ``reasoning_text``
+        # (alongside ``reasoning_opaque``) rather than ``reasoning_content``,
+        # so a thinking-only turn (empty content + reasoning) is otherwise seen
+        # as an empty response and dead-ends as "Empty response (no content or
+        # reasoning)".  Map ``reasoning_text`` → ``reasoning_content`` ONLY when
+        # the message has no text content: a content-bearing turn is left
+        # untouched (reasoning_text stays dropped there), so no new field
+        # reaches the wire on working turns.  reasoning_opaque replay deferred.
+        if reasoning_content is None:
+            _msg_content = getattr(msg, "content", None)
+            _content_empty = not (isinstance(_msg_content, str) and _msg_content.strip())
+            if _content_empty:
+                _re_extra = getattr(msg, "model_extra", None) or {}
+                if isinstance(_re_extra, dict):
+                    _reasoning_text = _re_extra.get("reasoning_text")
+                    if isinstance(_reasoning_text, str) and _reasoning_text:
+                        reasoning_content = _reasoning_text
+
         provider_data: Dict[str, Any] = {}
         if reasoning_content is not None:
             provider_data["reasoning_content"] = reasoning_content

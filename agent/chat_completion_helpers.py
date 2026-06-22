@@ -1889,6 +1889,10 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         model_name = None
         role = "assistant"
         reasoning_parts: list = []
+        # copilot-api's gemini-3-flash streams thinking via delta.reasoning_text
+        # (not reasoning_content); captured separately so a thinking-only turn
+        # (empty content) can surface it as reasoning_content at mock-build.
+        reasoning_text_parts: list = []
         usage_obj = None
         for chunk in stream:
             last_chunk_time["t"] = time.time()
@@ -1933,6 +1937,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 reasoning_parts.append(reasoning_text)
                 _fire_first_delta()
                 agent._fire_reasoning_delta(reasoning_text)
+
+            # copilot-api's gemini-3-flash streams thinking via reasoning_text
+            # (exposed on the delta's model_extra), mirroring the extra_content
+            # tool-call fallback below.  Captured separately so a thinking-only
+            # turn (empty content) can surface it as reasoning_content.
+            rt = getattr(delta, "reasoning_text", None)
+            if rt is None and hasattr(delta, "model_extra"):
+                rt = (delta.model_extra or {}).get("reasoning_text")
+            if isinstance(rt, str) and rt:
+                reasoning_text_parts.append(rt)
 
             # Accumulate text content — fire callback only when no tool calls
             if delta and delta.content:
@@ -2117,6 +2131,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 _dropped_names,
             )
             full_reasoning = "".join(reasoning_parts) or None
+            # copilot gemini-3 thinking-only fallback: when there is no
+            # reasoning_content but content is empty/whitespace, surface the
+            # accumulated reasoning_text as reasoning_content so the turn is
+            # not seen as empty.
+            if (
+                full_reasoning is None
+                and not (isinstance(full_content, str) and full_content.strip())
+                and reasoning_text_parts
+            ):
+                full_reasoning = "".join(reasoning_text_parts)
             mock_message = SimpleNamespace(
                 role=role,
                 content=full_content,
@@ -2141,6 +2165,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             effective_finish_reason = "length"
 
         full_reasoning = "".join(reasoning_parts) or None
+        # copilot gemini-3 thinking-only fallback: when there is no
+        # reasoning_content but content is empty/whitespace, surface the
+        # accumulated reasoning_text as reasoning_content so the turn is not
+        # seen as empty (mirrors normalize_response's non-streaming mapping).
+        if (
+            full_reasoning is None
+            and not (isinstance(full_content, str) and full_content.strip())
+            and reasoning_text_parts
+        ):
+            full_reasoning = "".join(reasoning_text_parts)
         mock_message = SimpleNamespace(
             role=role,
             content=full_content,
